@@ -3,25 +3,91 @@ use std::{fmt::Debug, hash::Hash};
 //rexport rustc_hash
 pub use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::group::check_logical_consistency;
+
+pub mod find;
+pub mod group;
+pub mod resource;
+
+///The only reserved char is '/', otherwise any utf-8 char is allowed as path segments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResourcePath(String);
+
 impl ResourcePath {
+    const ROOT_MARKER: &'static str = "";
+
     pub fn new(path: &str) -> Self {
-        // Ensure the path is normalized
-        let clean = path.trim().trim_start_matches('/').trim_end_matches('/').to_string();
-        Self(clean)
+        // Trim leading and trailing spaces and slashes.
+        let trimmed_path = path.trim().trim_start_matches('/').trim_end_matches('/');
+        // Collapse consecutive slashes to a single slash within the path,
+        // then check if the resulting path is empty or not.
+        let normalized_path = if trimmed_path.is_empty() {
+            // If the path is effectively root, use the ROOT_MARKER.
+            Self::ROOT_MARKER.to_string()
+        } else {
+            // Collapse consecutive slashes and retain single slashes between segments.
+            trimmed_path.split('/')
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<&str>>()
+                        .join("/")
+        };
+
+        ResourcePath(normalized_path)
     }
-    // Splits the resource path into segments for hierarchical traversal
+    pub fn new_from_segments(segments: &[&str]) -> Self {
+        ResourcePath::new(segments.join("/").as_str())
+    }
+    pub fn pop(&self)->Self{
+        let mut segments = self.segments();
+        segments.pop();
+        Self::new_from_segments(segments.as_slice())
+    }
+    pub fn is_root(&self) -> bool {
+        self.0 == Self::ROOT_MARKER
+    }
+
     pub fn segments(&self) -> Vec<&str> {
-        self.0.split('/').filter(|s| !s.is_empty()).collect()
+        if self.0 == Self::ROOT_MARKER {
+            vec![]
+        } else {
+            self.0.split('/').collect()
+        }
+    }
+    pub fn is_within(&self, other: &Self) -> bool {
+        self.0.starts_with(&other.0)
+    }
+    pub fn remainder(&self, prefix: &Self) -> Self {
+        let mut segments = self.segments();
+        let prefix_segments = prefix.segments();
+        for _ in 0..prefix_segments.len() {
+            segments.remove(0);
+        }
+        Self::new_from_segments(segments.as_slice())
+    }
+    pub fn prepend(&self, prefix: &Self) -> Self {
+        let mut segments = prefix.segments();
+        let self_segments = self.segments();
+        segments.extend(self_segments);
+        Self::new_from_segments(segments.as_slice())
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Permission{
     Read,
     Write,
     Execute,
+}
+
+impl Permission {
+    pub fn has_permission(&self, permission: &Permissions) -> bool {
+        match self {
+            Permission::Read => permission.read(),
+            Permission::Write => permission.write(),
+            Permission::Execute => permission.execute(),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,11 +98,28 @@ pub struct Permissions{
 }
 impl Permissions {
     pub fn new(read: bool, write: bool, execute: bool) -> Self { Self { read, write, execute } }
+    pub fn newr() -> Self { Self { read: true, write: false, execute: false } }
+    pub fn neww() -> Self { Self { read: false, write: true, execute: false } }
+    pub fn newx() -> Self { Self { read: false, write: false, execute: true } }
+    pub fn newrw() -> Self { Self { read: true, write: true, execute: false } }
+    pub fn newrx() -> Self { Self { read: true, write: false, execute: true } }
+    pub fn newwx() -> Self { Self { read: false, write: true, execute: true } }
+    pub fn newrwx() -> Self { Self { read: true, write: true, execute: true } }
     pub fn read(&self) -> bool { self.read }
     pub fn write(&self) -> bool { self.write }
     pub fn execute(&self) -> bool { self.execute }
-    pub fn is_lte(&self, other: &Self) -> bool {
-        self.read <= other.read && self.write <= other.write && self.execute <= other.execute
+    pub fn triple_set(&self) -> FxHashSet<Permission>{
+        let mut set = FxHashSet::with_capacity_and_hasher(3,Default::default());
+        if self.read{
+            set.insert(Permission::Read);
+        }
+        if self.write{
+            set.insert(Permission::Write);
+        }
+        if self.execute{
+            set.insert(Permission::Execute);
+        }
+        set
     }
 }
 
@@ -47,28 +130,27 @@ pub enum PermissionMode {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ExtantEntity<U,G>{
+pub enum Entity<U,G>{
     User(U),
     Group(G),
-}
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Entity<U,G>{
-    Extant(ExtantEntity<U,G>),
     Public,
 }
 
-///This is probably what is persisted
+///These should always be unique using the path and grantee.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PermEntry<U:Clone,G:Clone> {
-    permission: PermissionEntry,
-    path: ResourcePath,
-    grantor: U,
-    grantor_as_group: Option<G>,
-    grantee: Entity<U,G>,
+pub struct PermissionEntry<U:Clone,G:Clone> {
+    pub permission: PermissionsInfo,
+    pub path: ResourcePath,
+    pub grantor: U,
+    pub grantor_as_group: Option<G>,
+    pub grantee: Entity<U,G>,
 }
-impl<U:Clone,G:Clone> PermEntry<U, G> {
+impl<U:Clone,G:Clone> PermissionEntry<U, G> {
+    pub fn new(permission: PermissionsInfo, path: ResourcePath, grantor: U, grantor_as_group: Option<G>, grantee: Entity<U,G>) -> Self {
+        Self { permission, path, grantor, grantor_as_group, grantee }
+    }
     pub fn permissions(&self) -> &Permissions {
-        &self.permission.permission
+        &self.permission.permissions
     }
     pub fn expiration(&self) -> &Option<std::time::Duration> {
         &self.permission.expiration
@@ -76,30 +158,47 @@ impl<U:Clone,G:Clone> PermEntry<U, G> {
     pub fn shareable(&self) -> &Option<Permissions> {
         &self.permission.shareable
     }
+    pub fn incompatible_with_request(&self, request: &Permission) -> bool {
+        self.permission.incompatible_with_request(request)
+    }
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PermissionEntry {
+pub struct PermissionsInfo {
     mode: PermissionMode,
-    permission: Permissions,
+    permissions: Permissions,
     /// None means no expiration, Duration is since unix epoch.
     expiration: Option<std::time::Duration>,
     /// None means no sharing allowed, Some means sharing with only these permissions
     shareable: Option<Permissions>,
 }
-impl PermissionEntry {
+impl PermissionsInfo {
     pub fn new(mode: PermissionMode, permission: Permissions, expiration: Option<std::time::Duration>, shareable: Option<Permissions>) -> Self {
-        Self { mode, permission, expiration, shareable }
+        Self { mode, permissions: permission, expiration, shareable }
     }
-    pub fn read(&self) -> bool { self.permission.read() }
-    pub fn write(&self) -> bool { self.permission.write() }
-    pub fn execute(&self) -> bool { self.permission.execute() }
+    pub fn read(&self) -> bool { self.permissions.read() }
+    pub fn write(&self) -> bool { self.permissions.write() }
+    pub fn execute(&self) -> bool { self.permissions.execute() }
+    pub fn incompatible_with_request(&self, request: &Permission) -> bool {
+        match self.mode {
+            PermissionMode::Allow => false,
+            PermissionMode::Deny => !request.has_permission(&self.permissions),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionResult<U:Clone + Eq,G:Clone+ Eq>{
     Allowed,
     Denied,
-    Conflict{conflicting_groups:Vec<PermEntry<U,G>>, found_entry_path:ResourcePath},
+    Conflict{conflicting_groups:Vec<PermissionEntry<U,G>>, found_entry_path:ResourcePath},
+}
+pub struct UserGroupRelation<U,G>{
+    user: U,
+    group: G,
+}
+
+impl<U, G> UserGroupRelation<U, G> {
+    pub fn new(user: U, group: G) -> Self { Self { user, group } }
 }
 
 pub struct PermissionsManager<U,G>
@@ -107,31 +206,31 @@ where
     U: Hash + Eq + Clone,
     G: Hash + Eq + Clone,
 {
-    user_permissions: FxHashMap<ResourcePath,FxHashMap<U,PermEntry<U,G>>>,
-    group_permissions: FxHashMap<ResourcePath,FxHashMap<G,PermEntry<U,G>>>,
-    public_permissions: FxHashMap<ResourcePath,PermEntry<U,G>>,
+    user_permissions: FxHashMap<ResourcePath,FxHashMap<U,PermissionEntry<U,G>>>,
+    group_permissions: FxHashMap<ResourcePath,FxHashMap<G,PermissionEntry<U,G>>>,
+    public_permissions: FxHashMap<ResourcePath,PermissionEntry<U,G>>,
     groups_by_user: FxHashMap<U,FxHashSet<G>>,
 }
 
 impl<U, G> PermissionsManager<U, G>
 where
     U: Hash + Eq + Clone + Debug,
-    G: Hash + Eq + Clone + Debug,
+    G: Hash + Eq + Clone + Debug + Ord,
 {
-    pub fn new(data: Vec<PermEntry<U,G>>,groups:Vec<(G,Vec<U>)>) -> Self {
+    pub fn new(data: Vec<PermissionEntry<U,G>>,groups:Vec<UserGroupRelation<U,G>>) -> Self {
         let mut user_permissions = FxHashMap::default();
         let mut group_permissions = FxHashMap::default();
         let mut public_permissions = FxHashMap::default();
         let mut groups_by_user = FxHashMap::default();
         for entry in data {
             match entry.grantee.clone() {
-                Entity::Extant(ExtantEntity::User(user)) => {
+                Entity::User(user) => {
                     user_permissions
                         .entry(entry.path.clone())
                         .or_insert_with(FxHashMap::default)
                         .insert(user.clone(), entry);
                 }
-                Entity::Extant(ExtantEntity::Group(group)) => {
+                Entity::Group(group) => {
                     group_permissions
                         .entry(entry.path.clone())
                         .or_insert_with(FxHashMap::default)
@@ -142,12 +241,16 @@ where
                 }
             }
         }
-        for (group, users) in groups {
-            for user in users {
-                groups_by_user
-                    .entry(user)
-                    .or_insert_with(FxHashSet::default)
-                    .insert(group.clone());
+        for UserGroupRelation { user, group } in groups {
+            groups_by_user
+                .entry(user)
+                .or_insert_with(FxHashSet::default)
+                .insert(group.clone());
+        }
+        match check_logical_consistency(&group_permissions, &groups_by_user){
+            Ok(_) => (),
+            Err(e) => {
+                panic!("Group permissions are in conflict : {:?}",e);
             }
         }
         Self {
@@ -159,188 +262,12 @@ where
     }
     pub fn is_public(&self, resource: &ResourcePath, request: &Permission) -> bool {
         if let Some(entry) = self.find_perm_public(resource,request) {
-            entry.permission.mode == PermissionMode::Allow && has_permission(entry.permissions(), request)
+            allowed_and_has_permission(&entry.permission, request)
         } else {
             false
         }
     }
-    ///The main call to *find* the proper entry for a resource, not to check it.
-    pub fn find_permissions(&self, resource: &ResourcePath, user_id: Option<&U>, specific_group:Option<&G>,request: &Permission) -> (Option<PermEntry<U,G>>,Option<Result<PermEntry<U,G>,Vec<PermEntry<U,G>>>>) {
-        //start with public. The idea is if they were to log out they shouldn't gain access to this resource.
-        let mut found = Vec::new();
-        let mut result = (None,None);
-        result.0 = self.find_perm_public(resource,request);
-        //now we check a user's specific permissions, then user+group, then user in group.
-        let mut found_ambiguous = None;
-        if let Some(user_id) = user_id {
-            if let Some(f) = self.find_perm_user(resource, user_id,request) {
-                found.push(f);
-            }
-            if let Some(group) = specific_group {
-                if let Some(f) = self.find_perm_user_and_group(resource, user_id, group,request) {
-                    found.push(f);
-                }
-            }else{
-                if let Some(f) = self.find_perms_user_in_group(resource, user_id) {
-                    found_ambiguous = Some(f);
-                }
-            }
-        }
-
-        //we need to order all the vecs, but paths with the most segments last (so we can pop it off).
-        found.sort_by(|a,b| b.path.segments().len().cmp(&a.path.segments().len()));
-        let ambiguous_len = found_ambiguous.as_ref().map(|f|f.first().unwrap().path.segments().len()).unwrap_or(0);
-        //now we just need whatever is longest to analyze.
-        let exact = found.pop();
-        match (exact,found_ambiguous) {
-            (Some(entry),Some(ambiguous_entries)) => {
-                if entry.path.segments().len() > ambiguous_len {
-                    result.1 = Some(Ok(entry));
-                }else{
-                    result.1 = Some(Err(ambiguous_entries));
-                }
-            },
-            (Some(entry),None) => {
-                result.1 = Some(Ok(entry));
-            },
-            (None,Some(entries)) => {
-                result.1 = Some(Err(entries));
-            },
-            (None,None) => (),
-        }
-        result
-    }
-    pub fn find_perm_user(&self, resource: &ResourcePath, user_id: &U,request: &Permission) -> Option<PermEntry<U,G>> {
-        let segments = resource.segments();
-        for depth in (0..segments.len()).rev() {
-            let current_path = ResourcePath(segments[..=depth].join("/"));
-            // Check user-specific permissions
-            if let Some(user_perms) = self.user_permissions.get(&current_path) {
-                if let Some(entry) = user_perms.get(user_id) {
-                    if not_expired(entry.expiration()) {
-                        //if this is a deny, but != request, then we need to keep looking.
-                        if entry.permission.mode == PermissionMode::Deny && !has_permission(&entry.permissions(), request) {
-                            continue;
-                        }
-                        return Some(entry.clone());
-                    }
-                }
-            }
-        }
-        None
-    }
-    pub fn find_perm_user_and_group(&self, resource: &ResourcePath, user_id: &U, specific_group:&G,request: &Permission) -> Option<PermEntry<U,G>> {
-        match self.groups_by_user
-        .get(user_id)
-        .and_then(|f|f.get(specific_group)){
-            None => return None,
-            Some(_) => (),
-        }
-        let segments = resource.segments();
-        for depth in (0..segments.len()).rev() {
-            let current_path = ResourcePath(segments[..=depth].join("/"));
-            if let Some(group_perms) = self.group_permissions.get(&current_path) {
-                if let Some(entry) = group_perms.get(specific_group) {
-                    if not_expired(&entry.expiration()) {
-                        if entry.permission.mode == PermissionMode::Deny && !has_permission(&entry.permissions(), request) {
-                            continue;
-                        }
-                        return Some(entry.clone());
-                    }
-                }
-            }
-        }
-        None
-    }
-    pub fn find_perm_public(&self, resource: &ResourcePath,request: &Permission) -> Option<PermEntry<U,G>> {
-        let segments = resource.segments();
-        for depth in (0..segments.len()).rev() {
-            let current_path = ResourcePath(segments[..=depth].join("/"));
-            // Check public permissions
-            if let Some(public_entry) = self.public_permissions.get(&current_path) {
-                if not_expired(&public_entry.expiration()) {
-                    if public_entry.permission.mode == PermissionMode::Deny && !has_permission(&public_entry.permissions(), request) {
-                        continue;
-                    }
-                    return Some(public_entry.clone());
-                }
-            }
-        }
-
-        None
-    }
-    pub fn find_perms_user_in_group(&self, resource: &ResourcePath, user: &U)->Option<Vec<PermEntry<U,G>>>{
-        //this might be ambiguous or conflicting, we just need to gather info not make decisions.
-        let segments = resource.segments();
-        for depth in (0..segments.len()).rev() {
-            let current_path = ResourcePath(segments[..=depth].join("/"));
-            let found = self.get_group_permissions_by_user(&current_path, user);
-            if !found.is_empty(){//we return the deepest path we find with group permissions.
-                return Some(found);
-            }
-        }
-        None
-    }
-    pub fn group_request_conflicts(permissions: &[PermEntry<U,G>], request: &Permission) -> bool {
-        //first we see if there are conflicting modes present.
-        let mut conflicting_modes = Vec::new();
-        for entry in permissions {
-            if has_permission(&entry.permission.permission, request) {
-                conflicting_modes.push(entry.clone());
-            }
-        }
-        conflicting_modes.iter().any(|x| x.permission.mode == PermissionMode::Deny) &&
-        conflicting_modes.iter().any(|x| x.permission.mode == PermissionMode::Allow)
-    }
-    pub fn group_in_conflict(permissions: &[PermEntry<U,G>]) -> bool {
-        permissions.iter().any(|x| x.permission.mode == PermissionMode::Deny) &&
-        permissions.iter().any(|x| x.permission.mode == PermissionMode::Allow)
-    }
-    pub fn get_group_permissions_by_group(&self,current_path: &ResourcePath, group: &G) -> Option<PermEntry<U,G>> {
-        if let Some(group_perms) = self.group_permissions.get(current_path) {
-            if let Some(entry) = group_perms.get(group) {
-                if not_expired(&entry.expiration()) {
-                    return Some(entry.clone());
-                }
-            }
-        }
-        None
-    }
-    ///returns all groups that apply to this user and resource.
-    pub fn get_group_permissions_by_user(&self, current_path: &ResourcePath, user_id: &U) -> Vec<PermEntry<U,G>> {
-        let mut result = Vec::new();
-        if let Some(group_perms) = self.group_permissions.get(current_path) {
-            for group in self.groups_by_user.get(user_id).unwrap_or(&FxHashSet::default()) {
-                if let Some(entry) = group_perms.get(group) {
-                    if not_expired(&entry.expiration()) {
-                        result.push(entry.clone());
-                    }
-                }
-            }
-        }
-        result
-    }
-    // pub fn check_group_permissions(&self, current_path: &ResourcePath, specific_group: Option<&G>, user_id: &U) -> Option<Option<(ResourcePath, FullPermissionEntry<U, G>)>> {
-    //     if let Some(group_perms) = self.group_permissions.get(current_path) {
-    //         if let Some(group) = specific_group {
-    //             if let Some(entry) = group_perms.get(group) {
-    //                 if not_expired(&entry.expiration()) {
-    //                     return Some(Some((*current_path,entry.clone())));
-    //                 }
-    //             }
-    //         }else{
-    //             for group in self.groups_by_user.get(user_id).unwrap_or(&FxHashSet::default()) {
-    //                 if let Some(entry) = group_perms.get(group) {
-    //                     if not_expired(&entry.expiration()) {
-    //                         return Some(Some((*current_path,entry.clone())));
-    //                     }
-    //                 }
-    //             }
-    //         }
-    //     }
-    //     None
-    // }
-    pub fn check_permissions(&self, resource: &ResourcePath, user_id: Option<&U>, specific_group: Option<&G>, request: &Permission) -> Option<PermissionResult<U,G>> {
+    pub fn request_allowed(&self, resource: &ResourcePath, user_id: Option<&U>, specific_group: Option<&G>, request: &Permission) -> Option<bool> {
         let(public, user) = self.find_permissions(resource, user_id, specific_group,request);
         //if public has a equal or deeper path then just return that result.
         let public_path_len = public.as_ref().map(|f|f.path.segments().len()).unwrap_or(0);
@@ -351,11 +278,11 @@ where
         if public_path_len >= user_path_len {
             if let Some(found) = public {
                 if allowed_and_has_permission(&found.permission, request) {
-                    return Some(PermissionResult::Allowed);
+                    return Some(true);
                 }else{
-                    return Some(PermissionResult::Denied);
+                    return Some(false);
                 }
-            }//else they are equal (at zero), let this fall through to the user check anyway. We will return none there.
+            }//else they are equal let this fall through to the user check anyway. We will return none there.
         }
         //if we are here the public path is less deep than the user path, so we need to check the user.
         //if this doesn't pass, then we fallback to public permissions (as if they are logged out).
@@ -364,24 +291,24 @@ where
                 match results {
                     Ok(entry) => {
                         if allowed_and_has_permission(&entry.permission, request) {
-                            return Some(PermissionResult::Allowed);
+                            return Some(true);
                         }
-                        Some(PermissionResult::Denied)
+                        Some(false)
                     },
                     Err(entries) => {
                         if Self::group_request_conflicts(&entries, request) {
                             //we cannot know what to do, pass to the application to handle.
-                            let found_entry_path = entries.first().unwrap().path.clone();
-                            return Some(PermissionResult::Conflict{conflicting_groups:entries, found_entry_path})
+                            let _found_entry_path = entries.first().unwrap().path.clone();
+                            unimplemented!();
                         } else {
                             //find and check the any entry for permissions.
                             for entry in entries {
                                 if allowed_and_has_permission(&entry.permission, request) {
-                                    return Some(PermissionResult::Allowed);
+                                    return Some(true);
                                 }
                             }
                         }
-                        Some(PermissionResult::Denied)
+                        Some(false)
                     },
                 }
             },
@@ -390,51 +317,75 @@ where
         //fallback to public, but use the user option to preserve the information of whether a permission was found or not.
         public
         .map(|f|allowed_and_has_permission(&f.permission, request))
-        .map(|b|if b{PermissionResult::Allowed}else{PermissionResult::Denied})
+        //.map(|b|if b{PermissionResult::Allowed}else{PermissionResult::Denied})
         .or(user)
     }
     ///If the author only has access by way of a group, then the group must be passed in as the as_group parameter.
-    pub fn author_can_grant(&self, author:&U, as_group: Option<&G>, resource: &ResourcePath, permissions:&Permissions)-> bool{
+    fn grantor_can_grant(&self, new_entry: &PermissionEntry<U,G>)-> bool{
+        let PermissionEntry{path, grantor,grantor_as_group,permission,..} = &new_entry;
+        let permissions = &permission.permissions;
+        let shareable_pemrissions = permission.shareable;
         //Can the author grant these permissions?
         //if the author is doing this on the groups behalf, then we need to check the group permissions first.
         //if the author is doing this on their own behalf, then we need to check the user permissions first.
-        if let Some(as_group) = as_group {
-            return if let Some(entry) = self.find_perm_user_and_group(resource, author, as_group,&Permission::Read) {
-                entry.permission.mode == PermissionMode::Allow && entry.shareable().is_some() && entry.shareable().as_ref() <= Some(permissions)
-            }else{false}
+        if let Some(as_group) = grantor_as_group {
+            if let Some(groups) = self.groups_by_user.get(&grantor) {
+                if !groups.contains(as_group){
+                    return false
+                }
+                for perm in permissions.triple_set(){
+                    if let Some(f) = self.find_perm_user_and_group(path, grantor, as_group, &perm){
+                        if let Some(share) = f.shareable() {
+                            if permissions.triple_set().is_subset(&share.triple_set()) && shareable_pemrissions.map(|f|f.triple_set().is_subset(&share.triple_set())).unwrap_or(true) {
+                                continue;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }else{
+            for perm in permissions.triple_set(){
+                if let Some(f) = self.find_perm_user(path, grantor, &perm){
+                    if let Some(share) = f.shareable() {
+                        if permissions.triple_set().is_subset(&share.triple_set()) && shareable_pemrissions.map(|f|f.triple_set().is_subset(&share.triple_set())).unwrap_or(true) {
+                            continue;
+                        }
+                    }
+                }
+                return false;
+            }
         }
-
-        if let Some(entry) = self.find_perm_user(resource, author,&Permission::Read) {
-            entry.permission.mode == PermissionMode::Allow && entry.shareable().is_some() && entry.shareable().as_ref() <= Some(permissions)
-        }else{false}
-
+        true
     }
-    pub fn add_permission(&mut self,new_entry: PermEntry<U,G> ) -> Result<Option<PermEntry<U,G>>,()> {
-        let PermEntry{grantor,grantor_as_group,grantee,path,permission} = &new_entry;
-        //find the Entry for the author and this resource.
-        if !self.author_can_grant(grantor, grantor_as_group.as_ref(), path, &permission.permission){
-            return Err(());
-        }
+    ///This assumes the author can grant these permissions. (Run grantor_can_grant first)
+    fn add_entry_check_conflicts(&mut self,new_entry: PermissionEntry<U,G> ) -> Result<Option<PermissionEntry<U,G>>,Vec<Vec<PermissionEntry<U,G>>>> {
+        let PermissionEntry{grantee,path,..} = &new_entry;
         //We only allow one entry per resource, so we can just remove the old one and add the new one.
         //WE SIMPLY NEED TO FIND IF THERE IS ONE AT THIS LEVEL...
         //See if there is already an entry for this grantee at this resource.
         //if this is some we need to make sure we need to revoke this permission and issue the new one with new permissions.
         let overwritten_grantee_entry = match grantee{
-            Entity::Extant(ExtantEntity::User(u)) => {
+            Entity::User(u) => {
                 self.user_permissions.entry(path.clone())
                 .or_insert_with(FxHashMap::default)
                 .insert(u.clone(),new_entry.clone())
             },
-            Entity::Extant(ExtantEntity::Group(g))  => {
-                //DO MORE CHECKING HERE?
+            Entity::Group(g)  => {
                 let test_groups = self.groups_by_user.clone();
                 let mut test_group_perms = self.group_permissions.clone();
-                assert!(check_logical_consistency(&test_group_perms, &test_groups).is_ok(),"State is already illogical!");
+                if let Err(e) = check_logical_consistency(&test_group_perms, &test_groups){
+                    //we panic here since our request_allowed will panic if called, even before adding this function.
+                    panic!("State is already illogical! : {:?}",e);
+                    // eprintln!("State is already illogical!");
+                    // return Err(e);
+                }
                 test_group_perms.entry(path.clone())
                 .or_insert_with(FxHashMap::default)
                 .insert(g.clone(),new_entry.clone());
-                if !check_logical_consistency(&test_group_perms, &test_groups).is_ok(){
-                    return Err(());
+                if let Err(e) = check_logical_consistency(&test_group_perms, &test_groups){
+                    eprintln!("State became conflicted!");
+                    return Err(e);
                 }
                 self.group_permissions.entry(path.clone())
                 .or_insert_with(FxHashMap::default)
@@ -444,90 +395,122 @@ where
                 self.public_permissions.insert(path.clone(),new_entry.clone())
             },
         };
-        //So 'add' is really like a Put.
-
-        //DO WE CHECK IF THIS MAKES CONFLICTING STATES?
-        //For example adding a group to this resource might create a conflict.
-
         Ok(overwritten_grantee_entry)
     }
-}
-
-pub fn check_logical_consistency<U: Eq + Hash + Clone, G: Eq + Hash + Clone>(
-    group_permissions: &FxHashMap<ResourcePath, FxHashMap<G, PermEntry<U, G>>>,
-    groups_by_user: &FxHashMap<U, FxHashSet<G>>,
-) -> Result<(), (Vec<PermEntry<U,G>>,Vec<(ResourcePath,FxHashSet<U>)>)> {
-    let mut groups_of_users: FxHashMap<G, FxHashSet<U>> = FxHashMap::default();
-    // Populate groups_of_users for efficient lookup
-    for (user, groups) in groups_by_user {
-        for group in groups.iter() {
-            groups_of_users.entry(group.clone()).or_insert_with(FxHashSet::default).insert(user.clone());
-        }
-    }
-
-    let mut conflict_modes: Vec<PermEntry<U, G>> = Vec::new();
-    let mut user_conflicts = Vec::new();
-    for (resource, group_perms) in group_permissions {
-        let mut allow_groups = FxHashSet::default();
-        let mut deny_groups = FxHashSet::default();
-
-        for (group, entry) in group_perms {
-            match entry.permission.mode {
-                PermissionMode::Allow => {
-                    if deny_groups.contains(group) {
-                        conflict_modes.push(entry.clone());
-                    }
-                    allow_groups.insert(group.clone());
-                },
-                PermissionMode::Deny => {
-                    if allow_groups.contains(group) {
-                        conflict_modes.push(entry.clone());
-                    }
-                    deny_groups.insert(group.clone());
-                },
-            }
-        }
-
-        // Check for user overlaps between allow and deny groups
-        for allow_group in allow_groups.iter() {
-            if let Some(allow_users) = groups_of_users.get(allow_group) {
-                for deny_group in deny_groups.iter() {
-                    if let Some(deny_users) = groups_of_users.get(deny_group) {
-                        let intersection: FxHashSet<_> = allow_users.intersection(deny_users).collect();
-                        if !intersection.is_empty() {
-                            user_conflicts.push((resource.clone(), intersection.into_iter().cloned().collect()));
-                        }
-                    }
+    //This will ensure the grantor can grant && the entry does not generate conflicting permissions.
+    pub fn add_entry(&mut self,new_entry: PermissionEntry<U,G> ) -> Result<Option<PermissionEntry<U,G>>,Option<Vec<Vec<PermissionEntry<U,G>>>>> {
+        match self.grantor_can_grant(&new_entry){
+            true => {
+                match self.add_entry_check_conflicts(new_entry){
+                    Ok(a) => Ok(a),
+                    Err(e) => Err(Some(e)),
                 }
-            }
+            },
+            false => Err(None),
+
         }
     }
-    if conflict_modes.is_empty() && user_conflicts.is_empty() {
-        Ok(())
-    } else {
-        Err((conflict_modes,user_conflicts))
+    ///This function requires the resource path to be the path *where the entry is found*. Not just a 'path'.
+    pub fn remove_entry(&mut self, revoker:&U, resource:&ResourcePath, grantee:&Entity<U,G>)->Result<Option<PermissionEntry<U, G>>,()>{
+        //because we have a chain of grantors, any grantor can revoke any entry in their down line.
+
+        let target = match grantee{
+            Entity::User(u)=> {
+                self.user_permissions.get(resource).map(|f|f.get(u)).flatten()
+            },
+            Entity::Group(g) => {
+                self.group_permissions.get(resource).map(|f|f.get(g)).flatten()
+            },
+            Entity::Public => {
+                self.public_permissions.get(resource)
+            },
+        };
+        if target.is_none(){
+            return Err(());
+        }
+        let PermissionEntry{grantee:found_grantee, grantor_as_group,..} = target.unwrap();
+        if grantee != found_grantee{ //some sort of implementation error from the application? Or from our lib...
+            //maybe panic this?
+            //this is a pretty ambiguous state we are in.
+            eprintln!("The grantee does not match the found grantee. Not sure if this is this library's fault or the application's.");
+            return Err(());
+        }
+
+        //if the grantor is not the author, then we need to check the grantor chain.
+        //we need two iterators, one for the user perms, and one for the groups.
+        //we need to order them so the longest path is first
+        //then we need to peek the next one and advance the iter that has the longest path.
+        //if they tie, use the user perms first.
+
+        let mut user_chain = self.get_all_perm_user(&resource, revoker).unwrap_or(Vec::new());
+        let mut group_chain = self.get_all_perm_group(&resource, revoker);
+        user_chain.sort_by(|a,b| b.path.segments().len().cmp(&a.path.segments().len()));
+        group_chain.sort_by(|a,b| b.path.segments().len().cmp(&a.path.segments().len()));
+        let mut uc = user_chain.into_iter().peekable();
+        let mut gc = group_chain.into_iter().peekable();
+        let mut found = false;
+        loop {
+            let entry = match (uc.peek(),gc.peek()){
+                (Some(u),Some(g)) => {
+                    if u.path.segments().len() >= g.path.segments().len(){
+                        uc.next().unwrap()
+                    }else{
+                        gc.next().unwrap()
+                    }
+                },
+                (Some(_),None) => {
+                    uc.next().unwrap()
+                },
+                (None,Some(_)) => {
+                    gc.next().unwrap()
+                },
+                (None,None) => break,
+            };
+            if grantor_as_group.is_some() && entry.grantor_as_group.as_ref() == grantor_as_group.as_ref() {
+                //this must match the target entry, else revoker cannot deal remove this entry
+                //we check this first, so that if the user has been removed from the group, they *cannot* revoke any old granted entries
+                if self.groups_by_user.get(revoker).map(|f|f.contains(grantor_as_group.as_ref().unwrap())).unwrap_or(false){
+                    found = true;
+                    break;
+                }
+            }else if &entry.grantor == revoker {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(());
+        }
+        //remove the entry
+
+        Ok(match grantee{
+            Entity::User(u)=> {
+                self.user_permissions.entry(resource.clone())
+                .or_insert_with(FxHashMap::default)
+                .remove(u)
+            },
+            Entity::Group(g) => {
+                self.group_permissions.entry(resource.clone())
+                .or_insert_with(FxHashMap::default)
+                .remove(g)
+            },
+            Entity::Public => {
+                self.public_permissions.remove(resource)
+            },
+        })
     }
 }
-
-
 
 // Helper function to check if a permission entry has not expired
-fn not_expired(expiration: &Option<std::time::Duration>) -> bool {
+pub fn not_expired(expiration: &Option<std::time::Duration>) -> bool {
     match expiration {
         Some(expiry_date) => now() < *expiry_date,
         None => true, // No expiration means it's not expired
     }
 }
 // Helper function to check a single permission entry against the requested permission
-fn has_permission(permission: &Permissions, request: &Permission) -> bool {
-    match request {
-        Permission::Read => permission.read(),
-        Permission::Write => permission.write(),
-        Permission::Execute => permission.execute(),
-    }
-}
-fn allowed_and_has_permission(permission: &PermissionEntry, request: &Permission) -> bool {
-    permission.mode == PermissionMode::Allow && has_permission(&permission.permission, request)
+pub fn allowed_and_has_permission(permission: &PermissionsInfo, request: &Permission) -> bool {
+    permission.mode == PermissionMode::Allow && request.has_permission(&permission.permissions)
 }
 
 fn now() -> std::time::Duration {
@@ -537,49 +520,92 @@ fn now() -> std::time::Duration {
 }
 
 #[cfg(test)]
-mod test_super {
+mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
-    fn test_private_in_root() {
+    fn test_normalization() {
+        let path = ResourcePath::new("/some/path//to/dir/");
+        assert_eq!(path.0, "some/path/to/dir");
+    }
+
+    #[test]
+    fn test_root_path() {
         let root_path = ResourcePath::new("/");
-        let private_dir_path = ResourcePath::new("/private_dir/");
+        assert_eq!(root_path.0, ResourcePath::ROOT_MARKER);
+    }
 
-        let public_read_permissions = Permissions::new(true, false, false); // Read-only
-        let deny_permissions = Permissions::new(true, true, true); // Deny all
+    #[test]
+    fn test_empty_path() {
+        let empty_path = ResourcePath::new("");
+        assert_eq!(empty_path.0, ResourcePath::ROOT_MARKER);
+    }
 
-        // Root directory - public read access
-        let root_perm_entry: PermEntry<i32, i32> = PermEntry {
-            permission: PermissionEntry {
-                permission: public_read_permissions,
-                mode: PermissionMode::Allow,
-                expiration: None,
-                shareable: None,
-            },
-            path: root_path,
-            grantor: 0, // Assuming 0 is an admin or system user
-            grantor_as_group: None,
-            grantee: Entity::Public,
-        };
+    #[test]
+    fn test_segments() {
+        let path = ResourcePath::new("/some/path/to/dir/");
+        let segments = path.segments();
+        assert_eq!(segments, vec!["some", "path", "to", "dir"]);
+    }
 
-        // Private directory - deny read access
-        let private_dir_perm_entry = PermEntry {
-            permission: PermissionEntry {
-                permission: deny_permissions,
-                mode: PermissionMode::Deny,
-                expiration: None,
-                shareable: Some(deny_permissions),
-            },
-            path: private_dir_path,
-            grantor: 0, // Assuming 1 is the user who owns the private directory
-            grantor_as_group: None,
-            grantee: Entity::Public,
-        };
+    #[test]
+    fn test_root_segments() {
+        let root_path = ResourcePath::new("/");
+        let segments = root_path.segments();
+        assert!(segments.is_empty());
+    }
 
-        let perm_entries = vec![root_perm_entry, private_dir_perm_entry];
-        let pm = PermissionsManager::new(perm_entries,Vec::new());
-        let res = pm.check_permissions(&ResourcePath("/private_dir".to_string()), None, None, &Permission::Read);
-        assert_eq!(res, Some(PermissionResult::Denied));
+    #[test]
+    fn test_new_from_segments() {
+        let path = ResourcePath::new_from_segments(&["some", "path", "to", "dir"]);
+        assert_eq!(path.0, "some/path/to/dir");
+    }
+
+    #[test]
+    fn test_pop() {
+        let path = ResourcePath::new("/some/path/to/file.ext");
+        let popped_path = path.pop();
+        assert_eq!(popped_path.0, "some/path/to");
+    }
+
+    #[test]
+    fn test_pop_to_root() {
+        let path = ResourcePath::new("/some/");
+        let popped_path = path.pop();
+        assert_eq!(popped_path.0, ResourcePath::ROOT_MARKER);
+    }
+    #[test]
+    fn test_is_within() {
+        let path = ResourcePath::new("/some/path/to/file.ext");
+        let parent_path = ResourcePath::new("/some/path/to");
+        let other_path = ResourcePath::new("/some/path/too");
+        assert!(path.is_within(&parent_path));
+        assert!(!path.is_within(&other_path));
+        assert!(path.is_within(&path));
+    }
+    #[test]
+    fn test_remainder() {
+        let path = ResourcePath::new("/some/path/to/file.ext");
+        let parent_path = ResourcePath::new("/some/path/to");
+        let remainder = path.remainder(&parent_path);
+        assert_eq!(remainder, ResourcePath::new("file.ext"));
+    }
+    #[test]
+    fn test_prepend() {
+        let path = ResourcePath::new("file.ext");
+        let parent_path = ResourcePath::new("/some/path/to");
+        let new_path = path.prepend(&parent_path);
+        assert_eq!(new_path, ResourcePath::new("/some/path/to/file.ext"));
+    }
+    #[test]
+    fn simulate_moved_resource(){
+        let src = ResourcePath::new("/some/path/to");
+        let dst = ResourcePath::new("/some/path/too");
+        let path_1 = ResourcePath::new("/some/path/to/file.ext");
+        let path_2 = ResourcePath::new("/some/path/to/some/other/file.ext");
+        let path_3 = ResourcePath::new("/some/path/to");
+        assert_eq!(path_1.remainder(&src).prepend(&dst),ResourcePath::new("/some/path/too/file.ext"));
+        assert_eq!(path_2.remainder(&src).prepend(&dst),ResourcePath::new("/some/path/too/some/other/file.ext"));
+        assert_eq!(path_3.remainder(&src).prepend(&dst),ResourcePath::new("/some/path/too"));
     }
 }
