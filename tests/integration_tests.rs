@@ -1,5 +1,5 @@
 
-use permissions_helper::{group::check_logical_consistency, Entity, PermissionEntry, Permission, PermissionsInfo, PermissionMode, Permissions, PermissionsManager, ResourcePath, UserGroupRelation};
+use permitheus::{group::check_logical_consistency, Entity, PermissionEntry, Permission, PermissionsInfo, PermissionMode, Permissions, PermissionsManager, ResourcePath, UserGroupRelation};
 
 fn clean_data() -> (Vec<PermissionEntry<&'static str,&'static str>>,Vec<UserGroupRelation<&'static str,&'static str>>) {
     let data = vec![
