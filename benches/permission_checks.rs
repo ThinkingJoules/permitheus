@@ -1,8 +1,9 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use permitheus::{
-    ConflictResolution, Entity, PermissionEntry, Permission, PermissionsInfo, PermissionMode,
-    Permissions, PermissionsManager, ResourcePath, UserGroupRelation,
+    ConflictResolution, Entity, Permission, PermissionEntry, PermissionMode, Permissions,
+    PermissionsInfo, PermissionsManager, ResourcePath, UserGroupRelation,
 };
+use std::hint::black_box;
 
 fn create_large_permission_set() -> (
     Vec<PermissionEntry<u32, u32>>,
@@ -162,7 +163,11 @@ fn bench_request_allowed_with_conflict(c: &mut Criterion) {
     groups.push(UserGroupRelation::new(1, 0));
     groups.push(UserGroupRelation::new(1, 1));
 
-    let pm_deny_wins = PermissionsManager::new(entries.clone(), groups.clone(), ConflictResolution::DenyWins);
+    let pm_deny_wins = PermissionsManager::new(
+        entries.clone(),
+        groups.clone(),
+        ConflictResolution::DenyWins,
+    );
     let pm_allow_wins = PermissionsManager::new(entries, groups, ConflictResolution::AllowWins);
 
     c.bench_function("request_allowed: conflict (DenyWins)", |b| {

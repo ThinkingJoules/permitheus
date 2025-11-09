@@ -82,16 +82,31 @@ where
     /// Note: This may create permission conflicts which will be resolved at runtime
     /// according to the configured ConflictResolution policy.
     pub fn add_user_to_group(&mut self, user: U, group: G) -> bool {
-        self.groups_by_user
+        let added = self.groups_by_user
             .entry(user)
             .or_insert_with(FxHashSet::default)
-            .insert(group)
+            .insert(group);
+
+        // Clear cache since group membership changed
+        if added {
+            self.exact_cache.borrow_mut().clear();
+        }
+
+        added
     }
     pub fn remove_user_from_group(&mut self, user: U, group: G) -> bool {
-        if let Some(groups) = self.groups_by_user.get_mut(&user){
-            return groups.remove(&group);
+        let removed = if let Some(groups) = self.groups_by_user.get_mut(&user){
+            groups.remove(&group)
+        } else {
+            false
+        };
+
+        // Clear cache since group membership changed
+        if removed {
+            self.exact_cache.borrow_mut().clear();
         }
-        false
+
+        removed
     }
     pub fn get_all_perm_group(&self, resource: &ResourcePath, user: &U) -> Vec<PermissionEntry<U,G>> {
         let mut current_path = resource.clone();

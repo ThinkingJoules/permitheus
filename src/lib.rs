@@ -1,7 +1,8 @@
-use std::{fmt::Debug, hash::Hash};
+use std::{cell::RefCell, fmt::Debug, hash::Hash};
 
 //rexport rustc_hash
 pub use rustc_hash::{FxHashMap, FxHashSet};
+use lru::LruCache;
 
 pub mod find;
 pub mod group;
@@ -25,6 +26,7 @@ pub mod resource;
 /// assert!(root.is_root());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResourcePath(String);
 
 impl ResourcePath {
@@ -88,6 +90,7 @@ impl ResourcePath {
 
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Permission{
     Read,
     Write,
@@ -105,6 +108,7 @@ impl Permission {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Permissions{
     read: bool,
     write:bool,
@@ -138,6 +142,7 @@ impl Permissions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PermissionMode {
     Allow,
     Deny,
@@ -146,6 +151,7 @@ pub enum PermissionMode {
 /// Policy for resolving conflicts when a user belongs to multiple groups
 /// with conflicting Allow/Deny permissions for the same resource.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConflictResolution {
     /// Deny access if any group denies (most secure, recommended default)
     DenyWins,
@@ -156,6 +162,9 @@ pub enum ConflictResolution {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(serialize = "U: serde::Serialize, G: serde::Serialize")))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "U: serde::Deserialize<'de>, G: serde::Deserialize<'de>")))]
 pub enum Entity<U,G>{
     User(U),
     Group(G),
@@ -164,6 +173,9 @@ pub enum Entity<U,G>{
 
 ///These should always be unique using the path and grantee.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(serialize = "U: serde::Serialize, G: serde::Serialize")))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "U: serde::Deserialize<'de>, G: serde::Deserialize<'de>")))]
 pub struct PermissionEntry<U:Clone,G:Clone> {
     pub permission: PermissionsInfo,
     pub path: ResourcePath,
@@ -189,6 +201,7 @@ impl<U:Clone,G:Clone> PermissionEntry<U, G> {
     }
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PermissionsInfo {
     mode: PermissionMode,
     permissions: Permissions,
@@ -214,6 +227,7 @@ impl PermissionsInfo {
 
 /// Error returned when attempting to add a permission entry fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AddEntryError {
     /// The grantor does not have permission to grant the requested permissions.
     /// This could be because they lack the permission entirely, or they lack
@@ -223,6 +237,7 @@ pub enum AddEntryError {
 
 /// Error returned when attempting to remove a permission entry fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RemoveEntryError {
     /// The entry does not exist at the specified path.
     EntryNotFound,
@@ -233,6 +248,9 @@ pub enum RemoveEntryError {
 
 /// Result of a permission check, including conflict information for auditing.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(serialize = "U: serde::Serialize, G: serde::Serialize")))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "U: serde::Deserialize<'de>, G: serde::Deserialize<'de>")))]
 pub enum PermissionResult<U:Clone + Eq,G:Clone+ Eq>{
     /// Permission entry found and allows the request
     Allowed,
@@ -274,9 +292,12 @@ impl<U: Clone + Eq, G: Clone + Eq> PermissionResult<U, G> {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(serialize = "U: serde::Serialize, G: serde::Serialize")))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "U: serde::Deserialize<'de>, G: serde::Deserialize<'de>")))]
 pub struct UserGroupRelation<U,G>{
-    user: U,
-    group: G,
+    pub user: U,
+    pub group: G,
 }
 
 impl<U, G> UserGroupRelation<U, G> {
@@ -354,6 +375,15 @@ impl<U, G> UserGroupRelation<U, G> {
 /// );
 /// assert!(result.is_allowed());
 /// ```
+/// Cache key for exact permission lookups
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey<U: Clone + Eq + Hash, G: Clone + Eq + Hash> {
+    resource: ResourcePath,
+    user: Option<U>,
+    group: Option<G>,
+    permission: Permission,
+}
+
 pub struct PermissionsManager<U,G>
 where
     U: Hash + Eq + Clone,
@@ -364,6 +394,10 @@ where
     public_permissions: FxHashMap<ResourcePath,PermissionEntry<U,G>>,
     groups_by_user: FxHashMap<U,FxHashSet<G>>,
     conflict_policy: ConflictResolution,
+
+    // Performance cache (using RefCell for interior mutability in &self methods)
+    /// LRU cache for exact path lookups (bounded to 1000 entries to prevent memory growth)
+    exact_cache: RefCell<LruCache<CacheKey<U, G>, PermissionResult<U, G>>>,
 }
 
 impl<U, G> PermissionsManager<U, G>
@@ -410,8 +444,87 @@ where
             public_permissions,
             groups_by_user,
             conflict_policy,
+            // Initialize cache (1000 entry LRU)
+            exact_cache: RefCell::new(LruCache::new(std::num::NonZeroUsize::new(1000).unwrap())),
         }
     }
+
+    /// Exports all permission state for persistence.
+    ///
+    /// Returns a tuple of:
+    /// 1. All permission entries (user, group, and public)
+    /// 2. All group memberships
+    /// 3. The conflict resolution policy
+    ///
+    /// This state can be serialized (with the `serde` feature) and later restored
+    /// using `PermissionsManager::new()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use permitheus::*;
+    /// # let manager: PermissionsManager<&str, &str> = PermissionsManager::new(vec![], vec![], ConflictResolution::DenyWins);
+    /// // Export state
+    /// let (entries, groups, policy) = manager.dump();
+    ///
+    /// // Later, restore state
+    /// let restored = PermissionsManager::new(entries, groups, policy);
+    /// ```
+    #[cfg_attr(feature = "serde", doc = r#"
+With the `serde` feature enabled:
+
+```
+# use permitheus::*;
+# let manager: PermissionsManager<String, String> = PermissionsManager::new(vec![], vec![], ConflictResolution::DenyWins);
+// Serialize to JSON
+let dump = manager.dump();
+let json = serde_json::to_string(&dump).unwrap();
+
+// Save to file (use temp dir for tests)
+let temp_path = std::env::temp_dir().join("permissions.json");
+std::fs::write(&temp_path, &json).unwrap();
+
+// Deserialize from JSON
+let json = std::fs::read_to_string(&temp_path).unwrap();
+let (entries, groups, policy): (Vec<PermissionEntry<String, String>>, Vec<UserGroupRelation<String, String>>, ConflictResolution) = serde_json::from_str(&json).unwrap();
+let restored: PermissionsManager<String, String> = PermissionsManager::new(entries, groups, policy);
+
+// Cleanup
+std::fs::remove_file(&temp_path).ok();
+```
+"#)]
+    pub fn dump(&self) -> (Vec<PermissionEntry<U, G>>, Vec<UserGroupRelation<U, G>>, ConflictResolution) {
+        // Flatten user permissions
+        let mut entries = Vec::new();
+        for (_path, user_map) in &self.user_permissions {
+            for (_user, entry) in user_map {
+                entries.push(entry.clone());
+            }
+        }
+
+        // Flatten group permissions
+        for (_path, group_map) in &self.group_permissions {
+            for (_group, entry) in group_map {
+                entries.push(entry.clone());
+            }
+        }
+
+        // Flatten public permissions
+        for (_path, entry) in &self.public_permissions {
+            entries.push(entry.clone());
+        }
+
+        // Flatten group memberships
+        let mut groups = Vec::new();
+        for (user, user_groups) in &self.groups_by_user {
+            for group in user_groups {
+                groups.push(UserGroupRelation::new(user.clone(), group.clone()));
+            }
+        }
+
+        (entries, groups, self.conflict_policy)
+    }
+
     /// Convenience method to check if a resource is publicly accessible for a given permission.
     /// Equivalent to `request_allowed(resource, None, None, permission).is_allowed()`.
     pub fn is_public(&self, resource: &ResourcePath, request: &Permission) -> bool {
@@ -477,6 +590,30 @@ where
         user_perms.chain(group_perms)
     }
     pub fn request_allowed(&self, resource: &ResourcePath, user_id: Option<&U>, specific_group: Option<&G>, request: &Permission) -> PermissionResult<U,G> {
+        // Create cache key
+        let cache_key = CacheKey {
+            resource: resource.clone(),
+            user: user_id.cloned(),
+            group: specific_group.cloned(),
+            permission: *request,
+        };
+
+        // Check exact cache first (hot path optimization)
+        if let Some(cached_result) = self.exact_cache.borrow_mut().get(&cache_key) {
+            return cached_result.clone();
+        }
+
+        // Cache miss - do the full permission lookup
+        let result = self.request_allowed_uncached(resource, user_id, specific_group, request);
+
+        // Cache the result
+        self.exact_cache.borrow_mut().put(cache_key, result.clone());
+
+        result
+    }
+
+    /// Internal uncached implementation of request_allowed
+    fn request_allowed_uncached(&self, resource: &ResourcePath, user_id: Option<&U>, specific_group: Option<&G>, request: &Permission) -> PermissionResult<U,G> {
         let(public, user) = self.find_permissions(resource, user_id, specific_group,request);
         //if public has a equal or deeper path then just return that result.
         let public_path_len = public.as_ref().map(|f|f.path.segments().len()).unwrap_or(0);
@@ -642,6 +779,9 @@ where
             },
         };
 
+        // Clear cache since permissions changed
+        self.exact_cache.borrow_mut().clear();
+
         Ok(overwritten_entry)
     }
     /// Removes a permission entry. The revoker must be in the grantor chain for this entry.
@@ -733,6 +873,9 @@ where
                 self.public_permissions.remove(resource)
             },
         };
+
+        // Clear cache since permissions changed
+        self.exact_cache.borrow_mut().clear();
 
         removed.ok_or(RemoveEntryError::EntryNotFound)
     }
