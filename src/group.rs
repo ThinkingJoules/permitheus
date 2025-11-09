@@ -78,22 +78,14 @@ where
         }
         result
     }
-    pub fn add_user_to_group(&mut self, user: U, group: G) -> Result<bool,Vec<Vec<PermissionEntry<U,G>>>> {
-        let mut test_groups = self.groups_by_user.clone();
-        let test_group_perms = self.group_permissions.clone();
-        if let Err(e) = check_logical_consistency(&test_group_perms, &test_groups){
-            //we panic here since our request_allowed will panic if called, even before adding this function.
-            panic!("State is already illogical! : {:?}",e);
-            // eprintln!("State is already illogical!");
-            // return Err(e);
-        }
-        let added = test_groups.entry(user).or_insert_with(FxHashSet::default).insert(group);
-        if let Err(e) = check_logical_consistency(&test_group_perms, &test_groups){
-            eprintln!("State became conflicted!");
-            return Err(e);
-        }
-        self.groups_by_user = test_groups;
-        Ok(added)
+    /// Adds a user to a group. Returns true if the user was not already in the group.
+    /// Note: This may create permission conflicts which will be resolved at runtime
+    /// according to the configured ConflictResolution policy.
+    pub fn add_user_to_group(&mut self, user: U, group: G) -> bool {
+        self.groups_by_user
+            .entry(user)
+            .or_insert_with(FxHashSet::default)
+            .insert(group)
     }
     pub fn remove_user_from_group(&mut self, user: U, group: G) -> bool {
         if let Some(groups) = self.groups_by_user.get_mut(&user){

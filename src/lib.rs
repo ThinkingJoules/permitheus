@@ -3,13 +3,27 @@ use std::{fmt::Debug, hash::Hash};
 //rexport rustc_hash
 pub use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::group::check_logical_consistency;
-
 pub mod find;
 pub mod group;
 pub mod resource;
 
-///The only reserved char is '/', otherwise any utf-8 char is allowed as path segments.
+/// A hierarchical path to a resource, similar to Unix file paths.
+///
+/// The only reserved character is `/`, which separates path segments.
+/// All other UTF-8 characters are allowed. Paths are normalized on creation:
+/// - Leading and trailing slashes are removed
+/// - Consecutive slashes are collapsed to a single slash
+/// - Empty paths become the root path
+///
+/// # Examples
+/// ```
+/// # use permitheus::ResourcePath;
+/// let path = ResourcePath::new("/some/path/to/resource");
+/// assert_eq!(path.segments(), vec!["some", "path", "to", "resource"]);
+///
+/// let root = ResourcePath::new("/");
+/// assert!(root.is_root());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResourcePath(String);
 
@@ -129,6 +143,18 @@ pub enum PermissionMode {
     Deny,
 }
 
+/// Policy for resolving conflicts when a user belongs to multiple groups
+/// with conflicting Allow/Deny permissions for the same resource.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConflictResolution {
+    /// Deny access if any group denies (most secure, recommended default)
+    DenyWins,
+    /// Allow access if any group allows (most permissive)
+    AllowWins,
+    /// Deny access when conflicts are detected (fail-safe approach)
+    ConflictDenies,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Entity<U,G>{
     User(U),
@@ -186,12 +212,68 @@ impl PermissionsInfo {
     }
 }
 
+/// Error returned when attempting to add a permission entry fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddEntryError {
+    /// The grantor does not have permission to grant the requested permissions.
+    /// This could be because they lack the permission entirely, or they lack
+    /// sufficient shareable permissions to delegate.
+    GrantorLacksPermission,
+}
+
+/// Error returned when attempting to remove a permission entry fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoveEntryError {
+    /// The entry does not exist at the specified path.
+    EntryNotFound,
+    /// The revoker is not authorized to remove this entry.
+    /// This happens when the revoker is not in the grantor chain.
+    NotAuthorized,
+}
+
+/// Result of a permission check, including conflict information for auditing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionResult<U:Clone + Eq,G:Clone+ Eq>{
+    /// Permission entry found and allows the request
     Allowed,
+    /// Permission entry found and denies the request
     Denied,
-    Conflict{conflicting_groups:Vec<PermissionEntry<U,G>>, found_entry_path:ResourcePath},
+    /// No permission entry found for this resource/user combination
+    NotFound,
+    /// Conflict detected and resolved according to policy.
+    /// Contains the conflicting entries and path for auditing.
+    Conflict{
+        /// The result after applying the conflict resolution policy
+        resolved: bool,
+        /// The conflicting permission entries that caused the conflict
+        conflicting_groups: Vec<PermissionEntry<U,G>>,
+        /// The path where the conflict was found
+        found_entry_path: ResourcePath
+    },
 }
+
+impl<U: Clone + Eq, G: Clone + Eq> PermissionResult<U, G> {
+    /// Returns true if access is allowed (either Allowed or Conflict{resolved: true})
+    pub fn is_allowed(&self) -> bool {
+        match self {
+            PermissionResult::Allowed => true,
+            PermissionResult::Conflict { resolved, .. } => *resolved,
+            _ => false,
+        }
+    }
+
+    /// Returns true if this result indicates a conflict occurred
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, PermissionResult::Conflict { .. })
+    }
+
+    /// Returns true if no permission entry was found
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, PermissionResult::NotFound)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct UserGroupRelation<U,G>{
     user: U,
     group: G,
@@ -201,6 +283,77 @@ impl<U, G> UserGroupRelation<U, G> {
     pub fn new(user: U, group: G) -> Self { Self { user, group } }
 }
 
+/// The main permissions manager that handles hierarchical permission checking
+/// with inheritance, delegation, and conflict resolution.
+///
+/// Generic type parameters:
+/// - `U`: User identifier type (must be Hash + Eq + Clone)
+/// - `G`: Group identifier type (must be Hash + Eq + Clone + Ord)
+///
+/// # Architecture
+///
+/// The manager maintains three levels of permissions:
+/// 1. **User permissions**: Direct grants to specific users
+/// 2. **Group permissions**: Grants to groups that users belong to
+/// 3. **Public permissions**: Grants available to everyone (including unauthenticated users)
+///
+/// When checking permissions, the system searches from the requested path upward
+/// through the hierarchy, with deeper (more specific) permissions taking precedence.
+///
+/// # Conflict Resolution
+///
+/// When a user belongs to multiple groups with conflicting permissions (e.g., one allows
+/// and another denies), the configured `ConflictResolution` policy determines the outcome.
+/// See [`ConflictResolution`] for available policies.
+///
+/// # Examples
+///
+/// ```
+/// # use permitheus::*;
+/// // Bootstrap: grant system user full access to root
+/// let system_entry = PermissionEntry::new(
+///     PermissionsInfo::new(
+///         PermissionMode::Allow,
+///         Permissions::newrwx(),
+///         None,
+///         Some(Permissions::newrwx()),
+///     ),
+///     ResourcePath::new("/"),
+///     "system", // grantor (itself for bootstrap)
+///     None,
+///     Entity::User("system"),
+/// );
+///
+/// let mut manager: PermissionsManager<&str, &str> = PermissionsManager::new(
+///     vec![system_entry],
+///     vec![],
+///     ConflictResolution::DenyWins,
+/// );
+///
+/// // Now system can grant to others
+/// let entry = PermissionEntry::new(
+///     PermissionsInfo::new(
+///         PermissionMode::Allow,
+///         Permissions::newrw(),
+///         None,
+///         None,
+///     ),
+///     ResourcePath::new("/documents"),
+///     "system",
+///     None,
+///     Entity::User("admin"),
+/// );
+/// manager.add_entry(entry).unwrap();
+///
+/// // Check permission
+/// let result = manager.request_allowed(
+///     &ResourcePath::new("/documents/file.txt"),
+///     Some(&"admin"),
+///     None,
+///     &Permission::Read,
+/// );
+/// assert!(result.is_allowed());
+/// ```
 pub struct PermissionsManager<U,G>
 where
     U: Hash + Eq + Clone,
@@ -210,6 +363,7 @@ where
     group_permissions: FxHashMap<ResourcePath,FxHashMap<G,PermissionEntry<U,G>>>,
     public_permissions: FxHashMap<ResourcePath,PermissionEntry<U,G>>,
     groups_by_user: FxHashMap<U,FxHashSet<G>>,
+    conflict_policy: ConflictResolution,
 }
 
 impl<U, G> PermissionsManager<U, G>
@@ -217,7 +371,7 @@ where
     U: Hash + Eq + Clone + Debug,
     G: Hash + Eq + Clone + Debug + Ord,
 {
-    pub fn new(data: Vec<PermissionEntry<U,G>>,groups:Vec<UserGroupRelation<U,G>>) -> Self {
+    pub fn new(data: Vec<PermissionEntry<U,G>>,groups:Vec<UserGroupRelation<U,G>>, conflict_policy: ConflictResolution) -> Self {
         let mut user_permissions = FxHashMap::default();
         let mut group_permissions = FxHashMap::default();
         let mut public_permissions = FxHashMap::default();
@@ -247,27 +401,82 @@ where
                 .or_insert_with(FxHashSet::default)
                 .insert(group.clone());
         }
-        match check_logical_consistency(&group_permissions, &groups_by_user){
-            Ok(_) => (),
-            Err(e) => {
-                panic!("Group permissions are in conflict : {:?}",e);
-            }
-        }
+        // Note: We no longer panic on conflicts during initialization since
+        // the conflict_policy will handle them at runtime via resolve_conflict().
+        // The proactive check is still useful when adding groups/permissions incrementally.
         Self {
             user_permissions,
             group_permissions,
             public_permissions,
             groups_by_user,
+            conflict_policy,
         }
     }
+    /// Convenience method to check if a resource is publicly accessible for a given permission.
+    /// Equivalent to `request_allowed(resource, None, None, permission).is_allowed()`.
     pub fn is_public(&self, resource: &ResourcePath, request: &Permission) -> bool {
-        if let Some(entry) = self.find_perm_public(resource,request) {
-            allowed_and_has_permission(&entry.permission, request)
-        } else {
-            false
-        }
+        self.request_allowed(resource, None, None, request).is_allowed()
     }
-    pub fn request_allowed(&self, resource: &ResourcePath, user_id: Option<&U>, specific_group: Option<&G>, request: &Permission) -> Option<bool> {
+
+    /// Convenience method to check if a user can access a resource.
+    /// Returns true if the user is allowed, false otherwise (including conflicts resolved to deny).
+    ///
+    /// For detailed information including conflict detection, use [`request_allowed`](Self::request_allowed).
+    pub fn user_can_access(&self, resource: &ResourcePath, user: &U, permission: &Permission) -> bool {
+        self.request_allowed(resource, Some(user), None, permission).is_allowed()
+    }
+
+    /// Returns an iterator over all raw permission entries that directly apply to a user.
+    ///
+    /// This includes:
+    /// - Direct user permissions (Entity::User)
+    /// - Group permissions for groups the user belongs to (Entity::Group)
+    ///
+    /// This does NOT include:
+    /// - Public permissions (use `request_allowed` with `user_id = None` for those)
+    /// - Inherited permissions from parent paths
+    ///
+    /// # Important
+    ///
+    /// This returns the raw permission *entries*, not effective permissions after inheritance.
+    /// For example, if a user has permission on `/`, this method will only return that single
+    /// entry, not all paths under `/`. To check effective permissions for a specific resource,
+    /// use [`request_allowed`](Self::request_allowed).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use permitheus::*;
+    /// # let manager: PermissionsManager<&str, &str> = PermissionsManager::new(vec![], vec![], ConflictResolution::DenyWins);
+    /// for (path, entry) in manager.list_user_permissions(&"alice") {
+    ///     println!("Permission on {}: {:?}", path.segments().join("/"), entry.permissions());
+    /// }
+    /// ```
+    pub fn list_user_permissions<'a>(&'a self, user: &'a U)
+        -> impl Iterator<Item = (&'a ResourcePath, &'a PermissionEntry<U,G>)> + 'a
+    {
+        // Get user's direct permissions
+        let user_perms = self.user_permissions.iter()
+            .flat_map(move |(path, user_map)| {
+                user_map.get(user).map(|entry| (path, entry))
+            });
+
+        // Get user's group permissions
+        let group_perms = self.groups_by_user.get(user)
+            .into_iter()
+            .flat_map(move |user_groups| {
+                self.group_permissions.iter()
+                    .flat_map(move |(path, group_map)| {
+                        group_map.iter()
+                            .filter(move |(group_id, _)| user_groups.contains(*group_id))
+                            .map(move |(_, entry)| (path, entry))
+                    })
+            });
+
+        // Chain them together
+        user_perms.chain(group_perms)
+    }
+    pub fn request_allowed(&self, resource: &ResourcePath, user_id: Option<&U>, specific_group: Option<&G>, request: &Permission) -> PermissionResult<U,G> {
         let(public, user) = self.find_permissions(resource, user_id, specific_group,request);
         //if public has a equal or deeper path then just return that result.
         let public_path_len = public.as_ref().map(|f|f.path.segments().len()).unwrap_or(0);
@@ -277,49 +486,94 @@ where
         }).unwrap_or(0);
         if public_path_len >= user_path_len {
             if let Some(found) = public {
-                if allowed_and_has_permission(&found.permission, request) {
-                    return Some(true);
+                return if allowed_and_has_permission(&found.permission, request) {
+                    PermissionResult::Allowed
                 }else{
-                    return Some(false);
-                }
+                    PermissionResult::Denied
+                };
             }//else they are equal let this fall through to the user check anyway. We will return none there.
         }
         //if we are here the public path is less deep than the user path, so we need to check the user.
         //if this doesn't pass, then we fallback to public permissions (as if they are logged out).
-        let user = match user{
+        match user{
             Some(results) => {
                 match results {
                     Ok(entry) => {
                         if allowed_and_has_permission(&entry.permission, request) {
-                            return Some(true);
+                            return PermissionResult::Allowed;
                         }
-                        Some(false)
+                        PermissionResult::Denied
                     },
                     Err(entries) => {
                         if Self::group_request_conflicts(&entries, request) {
-                            //we cannot know what to do, pass to the application to handle.
-                            let _found_entry_path = entries.first().unwrap().path.clone();
-                            unimplemented!();
+                            // Conflict detected - apply resolution policy
+                            let found_entry_path = entries.first().unwrap().path.clone();
+                            let resolved = self.resolve_conflict(&entries, request);
+                            PermissionResult::Conflict {
+                                resolved,
+                                conflicting_groups: entries,
+                                found_entry_path,
+                            }
                         } else {
-                            //find and check the any entry for permissions.
+                            //find and check if any entry allows.
                             for entry in entries {
                                 if allowed_and_has_permission(&entry.permission, request) {
-                                    return Some(true);
+                                    return PermissionResult::Allowed;
                                 }
                             }
+                            PermissionResult::Denied
                         }
-                        Some(false)
                     },
                 }
             },
-            None => None,
-        };
-        //fallback to public, but use the user option to preserve the information of whether a permission was found or not.
-        public
-        .map(|f|allowed_and_has_permission(&f.permission, request))
-        //.map(|b|if b{PermissionResult::Allowed}else{PermissionResult::Denied})
-        .or(user)
+            None => {
+                // No user permission found, fall back to public
+                if let Some(found) = public {
+                    if allowed_and_has_permission(&found.permission, request) {
+                        PermissionResult::Allowed
+                    }else{
+                        PermissionResult::Denied
+                    }
+                } else {
+                    PermissionResult::NotFound
+                }
+            },
+        }
     }
+    /// Applies the conflict resolution policy to determine the final access decision
+    fn resolve_conflict(&self, entries: &[PermissionEntry<U,G>], request: &Permission) -> bool {
+        match self.conflict_policy {
+            ConflictResolution::DenyWins => {
+                // If any group denies, deny access
+                for entry in entries {
+                    if entry.permission.mode == PermissionMode::Deny && request.has_permission(&entry.permissions()) {
+                        return false;
+                    }
+                }
+                // Otherwise check if any allows
+                for entry in entries {
+                    if allowed_and_has_permission(&entry.permission, request) {
+                        return true;
+                    }
+                }
+                false
+            }
+            ConflictResolution::AllowWins => {
+                // If any group allows, allow access
+                for entry in entries {
+                    if allowed_and_has_permission(&entry.permission, request) {
+                        return true;
+                    }
+                }
+                false
+            }
+            ConflictResolution::ConflictDenies => {
+                // Any conflict results in denial
+                false
+            }
+        }
+    }
+
     ///If the author only has access by way of a group, then the group must be passed in as the as_group parameter.
     fn grantor_can_grant(&self, new_entry: &PermissionEntry<U,G>)-> bool{
         let PermissionEntry{path, grantor,grantor_as_group,permission,..} = &new_entry;
@@ -358,82 +612,63 @@ where
         }
         true
     }
-    ///This assumes the author can grant these permissions. (Run grantor_can_grant first)
-    fn add_entry_check_conflicts(&mut self,new_entry: PermissionEntry<U,G> ) -> Result<Option<PermissionEntry<U,G>>,Vec<Vec<PermissionEntry<U,G>>>> {
+    /// Adds a permission entry. Returns the previously existing entry for this
+    /// grantee at this exact path, if any. Note: This may create permission conflicts
+    /// which will be resolved at runtime according to the configured ConflictResolution policy.
+    pub fn add_entry(&mut self, new_entry: PermissionEntry<U,G>) -> Result<Option<PermissionEntry<U,G>>, AddEntryError> {
+        // Check if grantor has permission to grant
+        if !self.grantor_can_grant(&new_entry) {
+            return Err(AddEntryError::GrantorLacksPermission);
+        }
+
         let PermissionEntry{grantee,path,..} = &new_entry;
-        //We only allow one entry per resource, so we can just remove the old one and add the new one.
-        //WE SIMPLY NEED TO FIND IF THERE IS ONE AT THIS LEVEL...
-        //See if there is already an entry for this grantee at this resource.
-        //if this is some we need to make sure we need to revoke this permission and issue the new one with new permissions.
-        let overwritten_grantee_entry = match grantee{
+
+        // Insert the entry and return any previously existing entry for this grantee at this path
+        let overwritten_entry = match grantee {
             Entity::User(u) => {
-                self.user_permissions.entry(path.clone())
-                .or_insert_with(FxHashMap::default)
-                .insert(u.clone(),new_entry.clone())
+                self.user_permissions
+                    .entry(path.clone())
+                    .or_insert_with(FxHashMap::default)
+                    .insert(u.clone(), new_entry)
             },
-            Entity::Group(g)  => {
-                let test_groups = self.groups_by_user.clone();
-                let mut test_group_perms = self.group_permissions.clone();
-                if let Err(e) = check_logical_consistency(&test_group_perms, &test_groups){
-                    //we panic here since our request_allowed will panic if called, even before adding this function.
-                    panic!("State is already illogical! : {:?}",e);
-                    // eprintln!("State is already illogical!");
-                    // return Err(e);
-                }
-                test_group_perms.entry(path.clone())
-                .or_insert_with(FxHashMap::default)
-                .insert(g.clone(),new_entry.clone());
-                if let Err(e) = check_logical_consistency(&test_group_perms, &test_groups){
-                    eprintln!("State became conflicted!");
-                    return Err(e);
-                }
-                self.group_permissions.entry(path.clone())
-                .or_insert_with(FxHashMap::default)
-                .insert(g.clone(),new_entry.clone())
+            Entity::Group(g) => {
+                self.group_permissions
+                    .entry(path.clone())
+                    .or_insert_with(FxHashMap::default)
+                    .insert(g.clone(), new_entry)
             },
             Entity::Public => {
-                self.public_permissions.insert(path.clone(),new_entry.clone())
+                self.public_permissions.insert(path.clone(), new_entry)
             },
         };
-        Ok(overwritten_grantee_entry)
-    }
-    //This will ensure the grantor can grant && the entry does not generate conflicting permissions.
-    pub fn add_entry(&mut self,new_entry: PermissionEntry<U,G> ) -> Result<Option<PermissionEntry<U,G>>,Option<Vec<Vec<PermissionEntry<U,G>>>>> {
-        match self.grantor_can_grant(&new_entry){
-            true => {
-                match self.add_entry_check_conflicts(new_entry){
-                    Ok(a) => Ok(a),
-                    Err(e) => Err(Some(e)),
-                }
-            },
-            false => Err(None),
 
-        }
+        Ok(overwritten_entry)
     }
-    ///This function requires the resource path to be the path *where the entry is found*. Not just a 'path'.
-    pub fn remove_entry(&mut self, revoker:&U, resource:&ResourcePath, grantee:&Entity<U,G>)->Result<Option<PermissionEntry<U, G>>,()>{
+    /// Removes a permission entry. The revoker must be in the grantor chain for this entry.
+    /// This function requires the resource path to be the path *where the entry is found*, not just any path.
+    /// Returns the removed entry on success.
+    pub fn remove_entry(&mut self, revoker:&U, resource:&ResourcePath, grantee:&Entity<U,G>)->Result<PermissionEntry<U, G>, RemoveEntryError>{
         //because we have a chain of grantors, any grantor can revoke any entry in their down line.
 
         let target = match grantee{
             Entity::User(u)=> {
-                self.user_permissions.get(resource).map(|f|f.get(u)).flatten()
+                self.user_permissions.get(resource).and_then(|f|f.get(u))
             },
             Entity::Group(g) => {
-                self.group_permissions.get(resource).map(|f|f.get(g)).flatten()
+                self.group_permissions.get(resource).and_then(|f|f.get(g))
             },
             Entity::Public => {
                 self.public_permissions.get(resource)
             },
         };
-        if target.is_none(){
-            return Err(());
-        }
-        let PermissionEntry{grantee:found_grantee, grantor_as_group,..} = target.unwrap();
-        if grantee != found_grantee{ //some sort of implementation error from the application? Or from our lib...
-            //maybe panic this?
-            //this is a pretty ambiguous state we are in.
-            eprintln!("The grantee does not match the found grantee. Not sure if this is this library's fault or the application's.");
-            return Err(());
+
+        let target = target.ok_or(RemoveEntryError::EntryNotFound)?;
+
+        let PermissionEntry{grantee:found_grantee, grantor_as_group,..} = target;
+        if grantee != found_grantee{
+            // This should never happen - indicates internal inconsistency
+            eprintln!("The grantee does not match the found grantee. This is a library bug.");
+            return Err(RemoveEntryError::EntryNotFound);
         }
 
         //if the grantor is not the author, then we need to check the grantor chain.
@@ -479,11 +714,11 @@ where
             }
         }
         if !found {
-            return Err(());
+            return Err(RemoveEntryError::NotAuthorized);
         }
         //remove the entry
 
-        Ok(match grantee{
+        let removed = match grantee{
             Entity::User(u)=> {
                 self.user_permissions.entry(resource.clone())
                 .or_insert_with(FxHashMap::default)
@@ -497,7 +732,9 @@ where
             Entity::Public => {
                 self.public_permissions.remove(resource)
             },
-        })
+        };
+
+        removed.ok_or(RemoveEntryError::EntryNotFound)
     }
 }
 

@@ -1,5 +1,5 @@
 
-use permitheus::{group::check_logical_consistency, Entity, PermissionEntry, Permission, PermissionsInfo, PermissionMode, Permissions, PermissionsManager, ResourcePath, UserGroupRelation};
+use permitheus::{group::check_logical_consistency, ConflictResolution, Entity, PermissionEntry, Permission, PermissionsInfo, PermissionMode, Permissions, PermissionsManager, ResourcePath, UserGroupRelation};
 
 fn clean_data() -> (Vec<PermissionEntry<&'static str,&'static str>>,Vec<UserGroupRelation<&'static str,&'static str>>) {
     let data = vec![
@@ -52,7 +52,7 @@ fn clean_data() -> (Vec<PermissionEntry<&'static str,&'static str>>,Vec<UserGrou
 #[test]
 fn test_find_pub_permissions() {
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
     assert_eq!(pm.find_perm_public(&ResourcePath::new("/public/public.file/"),&Permission::Read).unwrap().path,
         ResourcePath::new("/public")
     );
@@ -69,7 +69,7 @@ fn test_find_pub_permissions() {
 #[test]
 fn test_find_user_permissions() {
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
     assert_eq!(pm.find_perm_user(&ResourcePath::new("public/public.file"),&"admin",&Permission::Read).unwrap().path,
         ResourcePath::new("/")
     );
@@ -88,7 +88,7 @@ fn test_find_user_permissions() {
 #[test]
 fn test_get_all_public(){
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
     assert_eq!(pm.get_all_perm_public(&ResourcePath::new("public/public.file")).unwrap().len(),1);
     assert_eq!(pm.get_all_perm_public(&ResourcePath::new("public/private/private.file")).unwrap().len(),2);
     assert_eq!(pm.get_all_perm_public(&ResourcePath::new("public/private/!private/public.file")).unwrap().len(),3);
@@ -98,7 +98,7 @@ fn test_get_all_public(){
 #[test]
 fn test_get_all_user(){
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
     assert_eq!(pm.get_all_perm_user(&ResourcePath::new("public/public.file"),&"admin").unwrap().len(),1);
     assert_eq!(pm.get_all_perm_user(&ResourcePath::new("/other"),&"b").unwrap().len(),1);
     assert_eq!(pm.get_all_perm_user(&ResourcePath::new("/other/b_read_only"),&"b").unwrap().len(),2);
@@ -109,7 +109,7 @@ fn test_get_all_user(){
 #[test]
 fn test_group_perms() {
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
     assert!(pm.get_group_permissions_by_group(&ResourcePath::new("/accounting/other"), &"Other").is_none());
     assert!(pm.get_group_permissions_by_group(&ResourcePath::new("/accounting/other"), &"Financials").is_none());
     assert!(pm.get_group_permissions_by_group(&ResourcePath::new("/accounting/"), &"Financials").is_some());
@@ -232,40 +232,40 @@ fn test_conflict_from_inheritance() {
 #[test]
 fn test_find_group(){
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
     assert!(pm.find_perms_user_in_group(&ResourcePath::new("/accounting/other"),&"a").unwrap().len() == 1);
 }
 #[test]
 fn check_perms_public(){
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
-    assert!(pm.request_allowed(&ResourcePath::new("/public/public.file/"),None,None,&Permission::Read).unwrap());
-    assert!(pm.request_allowed(&ResourcePath::new("no/path//exists/some.file"),None,None,&Permission::Read).is_none());
-    assert!(!pm.request_allowed(&ResourcePath::new("public/private/private.file"),None,None,&Permission::Read).unwrap());
-    assert!(pm.request_allowed(&ResourcePath::new("public/private//!private/public.file"),None,None,&Permission::Read).unwrap());
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
+    assert!(pm.request_allowed(&ResourcePath::new("/public/public.file/"),None,None,&Permission::Read).is_allowed());
+    assert!(pm.request_allowed(&ResourcePath::new("no/path//exists/some.file"),None,None,&Permission::Read).is_not_found());
+    assert!(!pm.request_allowed(&ResourcePath::new("public/private/private.file"),None,None,&Permission::Read).is_allowed());
+    assert!(pm.request_allowed(&ResourcePath::new("public/private//!private/public.file"),None,None,&Permission::Read).is_allowed());
 }
 #[test]
 fn check_perms_user(){
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
-    assert!(pm.request_allowed(&ResourcePath::new("public/public.file"),Some(&"admin"),None,&Permission::Read).unwrap());
-    assert!(pm.request_allowed(&ResourcePath::new("/other"),Some(&"b"),None,&Permission::Read).unwrap());
-    assert!(!pm.request_allowed(&ResourcePath::new("/other/b_read_only"),Some(&"b"),None,&Permission::Write).unwrap());
-    assert!(pm.request_allowed(&ResourcePath::new("/other/b_read_only"),Some(&"b"),None,&Permission::Read).unwrap());
-    assert!(pm.request_allowed(&ResourcePath::new("accounting"),Some(&"admin"),None,&Permission::Read).unwrap());
-    assert!(pm.request_allowed(&ResourcePath::new("/other/"),Some(&"admin"),None,&Permission::Read).unwrap());
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
+    assert!(pm.request_allowed(&ResourcePath::new("public/public.file"),Some(&"admin"),None,&Permission::Read).is_allowed());
+    assert!(pm.request_allowed(&ResourcePath::new("/other"),Some(&"b"),None,&Permission::Read).is_allowed());
+    assert!(!pm.request_allowed(&ResourcePath::new("/other/b_read_only"),Some(&"b"),None,&Permission::Write).is_allowed());
+    assert!(pm.request_allowed(&ResourcePath::new("/other/b_read_only"),Some(&"b"),None,&Permission::Read).is_allowed());
+    assert!(pm.request_allowed(&ResourcePath::new("accounting"),Some(&"admin"),None,&Permission::Read).is_allowed());
+    assert!(pm.request_allowed(&ResourcePath::new("/other/"),Some(&"admin"),None,&Permission::Read).is_allowed());
 }
 #[test]
 fn check_perms_group(){
     let (data,group) = clean_data();
-    let pm = PermissionsManager::new(data,group);
-    assert!(pm.request_allowed(&ResourcePath::new("/accounting/other"),Some(&"a"),None,&Permission::Read).unwrap());
-    assert!(pm.request_allowed(&ResourcePath::new("/accounting/other"),Some(&"d"),None,&Permission::Read).is_none());
+    let pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
+    assert!(pm.request_allowed(&ResourcePath::new("/accounting/other"),Some(&"a"),None,&Permission::Read).is_allowed());
+    assert!(pm.request_allowed(&ResourcePath::new("/accounting/other"),Some(&"d"),None,&Permission::Read).is_not_found());
 }
 #[test]
 fn test_add_and_remove_entry(){
     let (data,group) = clean_data();
-    let mut pm = PermissionsManager::new(data,group);
+    let mut pm = PermissionsManager::new(data, group, ConflictResolution::DenyWins);
     let entry = PermissionEntry::new(
         PermissionsInfo::new(PermissionMode::Allow, Permissions::newr(), None, Some(Permissions::newr())),
         ResourcePath::new("/other/b_read_only"), "admin", None, Entity::User("a")
@@ -309,7 +309,7 @@ fn test_add_and_remove_entry(){
 
     let c_no_write = pm.request_allowed(&ResourcePath::new("/other/b_read_only"), Some(&"c"), None, &Permission::Write);
     //a_add replaces b_add, so c no longer has write on this resource.
-    assert!(!c_no_write.unwrap(),"{:?}",c_no_write);
+    assert!(!c_no_write.is_allowed(),"{:?}",c_no_write);
 
     let c_add_err = PermissionEntry::new(
         PermissionsInfo::new(PermissionMode::Allow, Permissions::newr(), None, None),
@@ -339,6 +339,145 @@ fn test_add_and_remove_entry(){
     assert!(pm.remove_entry(&"b",&ResourcePath::new("/accounting"),&Entity::User("z")).is_err());
     //a can remove b's grant to 'z', since it was done as a group.
     assert!(pm.remove_entry(&"a",&ResourcePath::new("/accounting"),&Entity::User("z")).is_ok());
+}
+
+// ==================== CONFLICT RESOLUTION TESTS ====================
+
+fn setup_conflicting_groups() -> (Vec<PermissionEntry<&'static str, &'static str>>, Vec<UserGroupRelation<&'static str, &'static str>>) {
+    let data = vec![
+        // Group A allows read/write on /project
+        PermissionEntry::new(
+            PermissionsInfo::new(PermissionMode::Allow, Permissions::newrw(), None, None),
+            ResourcePath::new("/project"), "admin", Some("GroupA"), Entity::Group("GroupA")
+        ),
+        // Group B denies write on /project
+        PermissionEntry::new(
+            PermissionsInfo::new(PermissionMode::Deny, Permissions::neww(), None, None),
+            ResourcePath::new("/project"), "admin", Some("GroupB"), Entity::Group("GroupB")
+        ),
+        // User "alice" has individual read permission
+        PermissionEntry::new(
+            PermissionsInfo::new(PermissionMode::Allow, Permissions::newr(), None, None),
+            ResourcePath::new("/individual"), "admin", None, Entity::User("alice")
+        ),
+    ];
+
+    let groups = vec![
+        // Alice is in both groups (creates conflict)
+        UserGroupRelation::new("alice", "GroupA"),
+        UserGroupRelation::new("alice", "GroupB"),
+        // Bob is only in GroupA (no conflict)
+        UserGroupRelation::new("bob", "GroupA"),
+    ];
+
+    (data, groups)
+}
+
+#[test]
+fn test_conflict_deny_wins() {
+    let (data, groups) = setup_conflicting_groups();
+    let pm = PermissionsManager::new(data, groups, ConflictResolution::DenyWins);
+
+    // Alice has conflict: GroupA allows write, GroupB denies write
+    // With DenyWins policy, deny should win
+    let result = pm.request_allowed(&ResourcePath::new("/project"), Some(&"alice"), None, &Permission::Write);
+
+    // Should be a conflict that resolves to denied
+    assert!(result.is_conflict());
+    assert!(!result.is_allowed());
+
+    // Alice should still be able to read (both groups allow read)
+    let read_result = pm.request_allowed(&ResourcePath::new("/project"), Some(&"alice"), None, &Permission::Read);
+    assert!(read_result.is_allowed());
+
+    // Bob has no conflict (only in GroupA)
+    let bob_result = pm.request_allowed(&ResourcePath::new("/project"), Some(&"bob"), None, &Permission::Write);
+    assert!(bob_result.is_allowed());
+    assert!(!bob_result.is_conflict());
+}
+
+#[test]
+fn test_conflict_allow_wins() {
+    let (data, groups) = setup_conflicting_groups();
+    let pm = PermissionsManager::new(data, groups, ConflictResolution::AllowWins);
+
+    // Alice has conflict: GroupA allows write, GroupB denies write
+    // With AllowWins policy, allow should win
+    let result = pm.request_allowed(&ResourcePath::new("/project"), Some(&"alice"), None, &Permission::Write);
+
+    // Should be a conflict that resolves to allowed
+    assert!(result.is_conflict());
+    assert!(result.is_allowed());
+
+    // Alice should be able to read
+    let read_result = pm.request_allowed(&ResourcePath::new("/project"), Some(&"alice"), None, &Permission::Read);
+    assert!(read_result.is_allowed());
+}
+
+#[test]
+fn test_conflict_denies() {
+    let (data, groups) = setup_conflicting_groups();
+    let pm = PermissionsManager::new(data, groups, ConflictResolution::ConflictDenies);
+
+    // Alice has conflict: GroupA allows write, GroupB denies write
+    // With ConflictDenies policy, any conflict results in denial
+    let result = pm.request_allowed(&ResourcePath::new("/project"), Some(&"alice"), None, &Permission::Write);
+
+    // Should be a conflict that resolves to denied
+    assert!(result.is_conflict());
+    assert!(!result.is_allowed());
+
+    // But alice should still have individual permission on /individual
+    let individual_result = pm.request_allowed(&ResourcePath::new("/individual"), Some(&"alice"), None, &Permission::Read);
+    assert!(individual_result.is_allowed());
+    assert!(!individual_result.is_conflict());
+}
+
+#[test]
+fn test_no_conflict_when_both_allow() {
+    let data = vec![
+        PermissionEntry::new(
+            PermissionsInfo::new(PermissionMode::Allow, Permissions::newrw(), None, None),
+            ResourcePath::new("/shared"), "admin", Some("GroupA"), Entity::Group("GroupA")
+        ),
+        PermissionEntry::new(
+            PermissionsInfo::new(PermissionMode::Allow, Permissions::newrw(), None, None),
+            ResourcePath::new("/shared"), "admin", Some("GroupB"), Entity::Group("GroupB")
+        ),
+    ];
+
+    let groups = vec![
+        UserGroupRelation::new("alice", "GroupA"),
+        UserGroupRelation::new("alice", "GroupB"),
+    ];
+
+    let pm = PermissionsManager::new(data, groups, ConflictResolution::DenyWins);
+
+    // Both groups allow, no conflict
+    let result = pm.request_allowed(&ResourcePath::new("/shared"), Some(&"alice"), None, &Permission::Write);
+    assert!(result.is_allowed());
+    assert!(!result.is_conflict());
+}
+
+#[test]
+fn test_list_user_permissions() {
+    let (data, groups) = clean_data();
+    let pm = PermissionsManager::new(data, groups, ConflictResolution::DenyWins);
+
+    // Test listing permissions for user "b"
+    let b_perms: Vec<_> = pm.list_user_permissions(&"b").collect();
+
+    // "b" should have:
+    // - Direct permissions on /other and /other/b_read_only
+    // - Group permissions from Financials group on /accounting
+    assert!(b_perms.len() >= 2); // At least user permissions
+
+    // Check that we got some permissions
+    assert!(b_perms.iter().any(|(path, _)| path == &&ResourcePath::new("/other")));
+
+    // Test listing for user with no permissions
+    let z_perms: Vec<_> = pm.list_user_permissions(&"z").collect();
+    assert_eq!(z_perms.len(), 0);
 }
 
 
